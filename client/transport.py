@@ -52,6 +52,14 @@ _KEEPALIVE_INTERVAL_SECONDS = 5  # intervalo entre sondas
 _KEEPALIVE_PROBES = 3          # desiste (recv() erra) depois de 3 sondas sem resposta
 
 
+# O servidor (Simple ERP) manda um "ping" a cada 60s. Depois que o primeiro ping
+# chega, ficar 3 minutos sem receber nada quer dizer que a ligação morreu no
+# caminho, mesmo que o Windows ainda ache que está tudo certo: aí reconecta
+# sozinho, sem ninguém precisar clicar em "Salvar e reconectar". Com servidor
+# antigo, que não manda ping, essa espera não é ligada.
+_SERVER_SILENCE_LIMIT_SECONDS = 180
+
+
 def _enable_keepalive(conn: socket.socket) -> None:
     """Liga TCP keepalive multiplataforma - a sintonia fina (idle/interval/
     count) é Linux/macOS; no Windows entra via ioctl com outra API. Tudo
@@ -185,11 +193,18 @@ class ControllerTransport:
                     buffer, msg = self._read_message(buffer)
                     if msg is None:
                         raise ConnectionError("conexão encerrada pelo servidor")
+                    if msg.get("type") == "ping":
+                        self._conn.settimeout(_SERVER_SILENCE_LIMIT_SECONDS)
+                        continue
                     if msg:
                         self._dispatch(msg)
 
             except (OSError, ConnectionError, json.JSONDecodeError) as err:
                 logger.warning(f"Falha na conexão: {err}")
+            except Exception:
+                # Qualquer outro erro não pode matar a thread de conexão: sem ela a
+                # loja fica offline para sempre, até alguém reabrir o programa.
+                logger.exception("Erro inesperado na conexão")
             finally:
                 self.connected = False
                 if self._conn:

@@ -46,6 +46,13 @@ import uuid
 
 logger = logging.getLogger("controller_connector")
 
+# A conexão passa pelo Nginx Proxy Manager (stream TCP), que derruba a ligação
+# depois de alguns minutos sem nenhum dado passando. O keepalive do TCP não conta
+# como dado para ele. Por isso o servidor manda um "ping" de tempos em tempos:
+# mantém a ligação viva e, se a loja já caiu, a escrita falha e a conexão morta
+# sai da lista. Controller Machine antigo ignora mensagem que não é "job".
+_PING_EVERY_SECONDS = 60
+
 
 class ControllerConnector:
     def __init__(self, auth_check, host: str = "0.0.0.0", port: int = 7689, on_event=None):
@@ -70,6 +77,7 @@ class ControllerConnector:
         self._pending: dict[str, "queue.Queue"] = {}  # job_id -> fila esperando o ack
         self._running = False
         self._accept_thread: threading.Thread | None = None
+        self._ping_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ #
     # Ciclo de vida
@@ -85,6 +93,8 @@ class ControllerConnector:
         self._server_socket.listen()
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
+        self._ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
+        self._ping_thread.start()
         logger.info(f"[ControllerConnector] ouvindo em {self.host}:{self.port}")
 
     def stop(self) -> None:
@@ -201,7 +211,7 @@ class ControllerConnector:
 
         message = {"type": "job", "job_id": job_id, **job_body}
         try:
-            entry["conn"].sendall((json.dumps(message) + "\n").encode("utf-8"))
+            self._send_to_controller(entry, message)
         except OSError as err:
             self._pending.pop(job_id, None)
             return {"status": "error", "message": f"falha ao enviar: {err}"}
@@ -244,13 +254,18 @@ class ControllerConnector:
 
             mac_address = msg.get("mac_address")
             with self._lock:
+                previous_entry = self._clients.get(controller_id)
                 self._clients[controller_id] = {
                     "conn": conn,
                     "addr": addr,
-                    "mac_address": mac_address,
                     "devices": msg.get("devices", {}),
                     "last_seen": time.time(),
+                    "send_lock": threading.Lock(),
                 }
+            if previous_entry:
+                # A loja reconectou e a conexão antiga ficou pendurada (caiu sem
+                # avisar). Fecha agora para ela não ficar ocupando a lista.
+                self._close_quietly(previous_entry["conn"])
             self._send_raw(conn, {"type": "register_ack", "status": "ok"})
             # addr (IP:porta da conexão TCP) muda a cada renovação de DHCP -
             # mesma loja, mesmo PDV, "chegando" de IP diferente toda hora
@@ -272,11 +287,50 @@ class ControllerConnector:
         except (OSError, json.JSONDecodeError) as err:
             logger.warning(f"[ControllerConnector] {controller_id or addr}: {err}")
         finally:
+            # Só tira da lista se a conexão registrada ainda for esta. Quando uma
+            # conexão antiga e morta termina depois que a loja já reconectou, ela
+            # não pode apagar a conexão nova (era isso que deixava a impressora
+            # "offline" até alguém clicar em reconectar no Controller Machine).
             with self._lock:
-                self._clients.pop(controller_id, None)
-            conn.close()
-            if controller_id:
+                current_entry = self._clients.get(controller_id)
+                this_connection_is_current = current_entry is not None and current_entry["conn"] is conn
+                if this_connection_is_current:
+                    self._clients.pop(controller_id)
+            self._close_quietly(conn)
+            if this_connection_is_current:
                 self._emit("controller_disconnected", {"controller_id": controller_id})
+
+    def _ping_loop(self) -> None:
+        while self._running:
+            time.sleep(_PING_EVERY_SECONDS)
+            with self._lock:
+                connected_entries = list(self._clients.values())
+            for entry in connected_entries:
+                try:
+                    self._send_to_controller(entry, {"type": "ping"})
+                except OSError:
+                    # Ligação morta: fechar faz o _handle_client dela terminar e limpar a lista.
+                    self._close_quietly(entry["conn"])
+
+    @staticmethod
+    def _send_to_controller(entry: dict, message: dict) -> None:
+        # Ping e job saem de threads diferentes; o lock impede que as duas
+        # mensagens se misturem no meio do envio.
+        with entry["send_lock"]:
+            entry["conn"].sendall((json.dumps(message) + "\n").encode("utf-8"))
+
+    @staticmethod
+    def _close_quietly(conn: socket.socket) -> None:
+        # shutdown antes do close: no Linux, só o close feito por outra thread não
+        # acorda o recv() que está esperando nessa conexão.
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     def _on_message(self, controller_id: str, msg: dict) -> None:
         msg_type = msg.get("type")
