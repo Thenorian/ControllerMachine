@@ -24,6 +24,7 @@ def print_raw(connection: dict, data: bytes) -> None:
 
     if system == "Windows":
         import win32print
+        _check_printer_exists_on_windows(os_name)
         handle = win32print.OpenPrinter(os_name)
         try:
             win32print.StartDocPrinter(handle, 1, ("Controller Machine", None, "RAW"))
@@ -42,6 +43,27 @@ def print_raw(connection: dict, data: bytes) -> None:
         return
 
     raise NotImplementedError(f"print_raw não implementado para {system!r}")
+
+
+def _check_printer_exists_on_windows(os_name: str) -> None:
+    """O Windows só responde "(1801) O nome da impressora é inválido", que não
+    diz nada para quem está na loja. Acontece quando a impressora foi
+    reinstalada (vira "... (Cópia 1)"), renomeada ou removida depois de
+    cadastrada aqui. A mensagem volta para a tela do Simple ERP."""
+    from discovery import discover_os_printers
+
+    is_network_path = os_name.startswith("\\\\")  # \\servidor\impressora abre mesmo fora da lista
+    if is_network_path:
+        return
+    printers_on_this_computer = discover_os_printers()
+    if os_name in printers_on_this_computer:
+        return
+    printers_text = ", ".join(printers_on_this_computer) or "nenhuma"
+    raise ValueError(
+        f'A impressora "{os_name}" não existe mais neste computador. '
+        f"Abra o Controller Machine, edite o dispositivo e escolha a impressora de novo. "
+        f"Impressoras encontradas: {printers_text}."
+    )
 
 
 def print_via_tcp(connection: dict, data: bytes, timeout: float = 10) -> None:
