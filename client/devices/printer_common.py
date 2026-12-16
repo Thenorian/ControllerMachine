@@ -58,11 +58,9 @@ def _check_printer_exists_on_windows(os_name: str) -> None:
     printers_on_this_computer = discover_os_printers()
     if os_name in printers_on_this_computer:
         return
-    printers_text = ", ".join(printers_on_this_computer) or "nenhuma"
     raise ValueError(
-        f'A impressora "{os_name}" não existe mais neste computador. '
-        f"Abra o Controller Machine, edite o dispositivo e escolha a impressora de novo. "
-        f"Impressoras encontradas: {printers_text}."
+        f'Não existe impressora com o nome "{os_name}" neste computador. '
+        f"No Controller Machine, edite o dispositivo e escolha a impressora de novo"
     )
 
 

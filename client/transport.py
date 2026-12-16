@@ -128,6 +128,7 @@ class ControllerTransport:
         # ao mudar dispositivos). Sem a trava, duas mensagens podiam sair
         # misturadas e o servidor derrubava a conexão.
         self._send_lock = threading.Lock()
+        self.last_job_at: float | None = None  # quando chegou o último trabalho (impressão, balança)
 
     def start(self) -> None:
         if self.running:
@@ -250,6 +251,7 @@ class ControllerTransport:
     def _dispatch(self, msg: dict) -> None:
         if msg.get("type") != "job":
             return
+        self.last_job_at = time.time()
         job_id = msg.get("job_id")
         try:
             result = self.on_job(msg)

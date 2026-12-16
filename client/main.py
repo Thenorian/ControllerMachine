@@ -19,6 +19,7 @@ import base64
 import logging
 import platform
 import sys
+import time
 from datetime import datetime
 
 import print_history
@@ -380,6 +381,14 @@ def run_windows(catalog: DeviceCatalog, transport: ControllerTransport, ask_fold
     window.mainloop()
 
 
+LOJA_PARADA_SEGUNDOS = 600
+
+
+def loja_imprimiu_ha_pouco(transport) -> bool:
+    ultimo_trabalho = getattr(transport, "last_job_at", None)
+    return ultimo_trabalho is not None and time.time() - ultimo_trabalho < LOJA_PARADA_SEGUNDOS
+
+
 def _agendar_verificacao_de_atualizacao(window) -> None:
     """Tkinter não tem "sleep em loop" (é single-thread, bloquear travaria a
     janela/bandeja) - `.after()` agenda a checagem sem travar nada. Primeira
@@ -389,6 +398,11 @@ def _agendar_verificacao_de_atualizacao(window) -> None:
     (window.quit devolve o controle depois de mainloop(), main() termina e
     o processo libera o arquivo pro .bat copiar por cima)."""
     def checar():
+        if loja_imprimiu_ha_pouco(window.transport):
+            # Atualizar fecha e reabre o programa (alguns segundos sem
+            # conexão). Com a loja vendendo, espera ela ficar parada.
+            window.after(LOJA_PARADA_SEGUNDOS * 1000, checar)
+            return
         try:
             # Checkbox "Atualização automática" (aba Configurações) - só
             # desliga essa checagem periódica, "Verificar agora"/"Forçar
