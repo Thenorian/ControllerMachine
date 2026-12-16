@@ -52,14 +52,16 @@ _KEEPALIVE_INTERVAL_SECONDS = 5  # intervalo entre sondas
 _KEEPALIVE_PROBES = 3          # desiste (recv() erra) depois de 3 sondas sem resposta
 
 
-# O servidor (Simple ERP) manda um "ping" a cada 20s para cada loja que ele
-# conhece. Depois que o primeiro ping chega, ficar 1 minuto sem receber nada
-# quer dizer uma de duas coisas: a ligação morreu no caminho (mesmo que o
-# Windows ache que está tudo certo) ou o servidor esqueceu esta loja e mostra a
-# impressora como "offline". Nos dois casos reconecta sozinho, sem ninguém
-# precisar clicar em "Salvar e reconectar". Com servidor antigo, que não manda
-# ping, essa espera não é ligada.
-_SERVER_SILENCE_LIMIT_SECONDS = 60
+# O servidor (Simple ERP) manda um "ping" de tempos em tempos para cada loja que
+# ele conhece, e avisa o intervalo na resposta do registro. Ficar 3 intervalos
+# sem receber nada quer dizer uma de duas coisas: a ligação morreu no caminho
+# (mesmo que o Windows ache que está tudo certo) ou o servidor esqueceu esta
+# loja e mostra a impressora como "offline". Nos dois casos reconecta sozinho,
+# sem ninguém precisar clicar em "Salvar e reconectar".
+_MISSED_PINGS_BEFORE_RECONNECT = 3
+# Servidor que manda ping mas não avisa o intervalo (pinga a cada 60s): só
+# depois do primeiro ping, com folga de 3 minutos.
+_SILENCE_LIMIT_FOR_SERVER_WITHOUT_INTERVAL_SECONDS = 180
 
 # Abrir a conexão e receber a resposta do registro não podem esperar para
 # sempre: se o servidor aceitar a conexão e não responder, a loja ficaria
@@ -203,9 +205,12 @@ class ControllerTransport:
                 # Registrado. Servidor que manda ping avisa na resposta do
                 # registro: o limite de silêncio vale desde já. Servidor antigo
                 # não avisa: espera sem prazo, até um ping chegar.
-                if msg.get("ping_every_seconds"):
-                    self._conn.settimeout(_SERVER_SILENCE_LIMIT_SECONDS)
+                ping_every_seconds = msg.get("ping_every_seconds")
+                if ping_every_seconds:
+                    silence_limit = ping_every_seconds * _MISSED_PINGS_BEFORE_RECONNECT
+                    self._conn.settimeout(silence_limit)
                 else:
+                    silence_limit = _SILENCE_LIMIT_FOR_SERVER_WITHOUT_INTERVAL_SECONDS
                     self._conn.settimeout(None)
                 logger.info("Conectado e registrado no connector")
                 self.connected = True
@@ -216,7 +221,7 @@ class ControllerTransport:
                     if msg is None:
                         raise ConnectionError("conexão encerrada pelo servidor")
                     if msg.get("type") == "ping":
-                        self._conn.settimeout(_SERVER_SILENCE_LIMIT_SECONDS)
+                        self._conn.settimeout(silence_limit)
                         continue
                     if msg:
                         self._dispatch(msg)
