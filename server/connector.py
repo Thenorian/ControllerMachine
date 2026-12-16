@@ -46,12 +46,13 @@ import uuid
 
 logger = logging.getLogger("controller_connector")
 
-# A conexão passa pelo Nginx Proxy Manager (stream TCP), que derruba a ligação
-# depois de alguns minutos sem nenhum dado passando. O keepalive do TCP não conta
-# como dado para ele. Por isso o servidor manda um "ping" de tempos em tempos:
-# mantém a ligação viva e, se a loja já caiu, a escrita falha e a conexão morta
-# sai da lista. Controller Machine antigo ignora mensagem que não é "job".
-_PING_EVERY_SECONDS = 60
+# O servidor manda um "ping" de tempos em tempos para cada loja da lista. Serve
+# para três coisas: mantém a ligação viva em roteador ou proxy que corta conexão
+# parada; se a loja já caiu, a escrita falha e a conexão morta sai da lista; e
+# o Controller Machine 1.9 em diante reconecta sozinho quando fica 1 minuto sem
+# ping (ou seja, quando este servidor esqueceu a loja por qualquer motivo).
+# Controller Machine antigo ignora mensagem que não é "job".
+_PING_EVERY_SECONDS = 20
 
 
 class ControllerConnector:
@@ -258,6 +259,7 @@ class ControllerConnector:
                 self._clients[controller_id] = {
                     "conn": conn,
                     "addr": addr,
+                    "mac_address": mac_address,
                     "devices": msg.get("devices", {}),
                     "last_seen": time.time(),
                     "send_lock": threading.Lock(),
@@ -266,7 +268,9 @@ class ControllerConnector:
                 # A loja reconectou e a conexão antiga ficou pendurada (caiu sem
                 # avisar). Fecha agora para ela não ficar ocupando a lista.
                 self._close_quietly(previous_entry["conn"])
-            self._send_raw(conn, {"type": "register_ack", "status": "ok"})
+            # ping_every_seconds avisa a loja que este servidor manda ping: o
+            # Controller Machine 1.9+ já liga o limite de silêncio na hora.
+            self._send_raw(conn, {"type": "register_ack", "status": "ok", "ping_every_seconds": _PING_EVERY_SECONDS})
             # addr (IP:porta da conexão TCP) muda a cada renovação de DHCP -
             # mesma loja, mesmo PDV, "chegando" de IP diferente toda hora
             # nesse evento. mac_address (quando o Controller Machine manda,

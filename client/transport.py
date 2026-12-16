@@ -52,12 +52,20 @@ _KEEPALIVE_INTERVAL_SECONDS = 5  # intervalo entre sondas
 _KEEPALIVE_PROBES = 3          # desiste (recv() erra) depois de 3 sondas sem resposta
 
 
-# O servidor (Simple ERP) manda um "ping" a cada 60s. Depois que o primeiro ping
-# chega, ficar 3 minutos sem receber nada quer dizer que a ligação morreu no
-# caminho, mesmo que o Windows ainda ache que está tudo certo: aí reconecta
-# sozinho, sem ninguém precisar clicar em "Salvar e reconectar". Com servidor
-# antigo, que não manda ping, essa espera não é ligada.
-_SERVER_SILENCE_LIMIT_SECONDS = 180
+# O servidor (Simple ERP) manda um "ping" a cada 20s para cada loja que ele
+# conhece. Depois que o primeiro ping chega, ficar 1 minuto sem receber nada
+# quer dizer uma de duas coisas: a ligação morreu no caminho (mesmo que o
+# Windows ache que está tudo certo) ou o servidor esqueceu esta loja e mostra a
+# impressora como "offline". Nos dois casos reconecta sozinho, sem ninguém
+# precisar clicar em "Salvar e reconectar". Com servidor antigo, que não manda
+# ping, essa espera não é ligada.
+_SERVER_SILENCE_LIMIT_SECONDS = 60
+
+# Abrir a conexão e receber a resposta do registro não podem esperar para
+# sempre: se o servidor aceitar a conexão e não responder, a loja ficaria
+# parada "tentando conectar" até alguém mexer.
+_CONNECT_TIMEOUT_SECONDS = 15
+_REGISTER_ANSWER_TIMEOUT_SECONDS = 30
 
 
 def _enable_keepalive(conn: socket.socket) -> None:
@@ -116,6 +124,10 @@ class ControllerTransport:
         self._retry_delay = 5
         self._max_retry_delay = 60
         self._wake_event = threading.Event()
+        # A conexão manda mensagens de duas threads (a da conexão e a da janela,
+        # ao mudar dispositivos). Sem a trava, duas mensagens podiam sair
+        # misturadas e o servidor derrubava a conexão.
+        self._send_lock = threading.Lock()
 
     def start(self) -> None:
         if self.running:
@@ -167,8 +179,10 @@ class ControllerTransport:
             self.server_reachable = False
             try:
                 self._conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._conn.settimeout(_CONNECT_TIMEOUT_SECONDS)
                 self._conn.connect((self.host, self.port))
                 _enable_keepalive(self._conn)
+                self._conn.settimeout(_REGISTER_ANSWER_TIMEOUT_SECONDS)
                 self.server_reachable = True  # TCP ok — mesmo que o registro falhe a seguir
 
                 self._send({
@@ -185,6 +199,13 @@ class ControllerTransport:
                     raise ConnectionError(f"registro recusado: {msg}")
 
                 self.last_error = None
+                # Registrado. Servidor que manda ping avisa na resposta do
+                # registro: o limite de silêncio vale desde já. Servidor antigo
+                # não avisa: espera sem prazo, até um ping chegar.
+                if msg.get("ping_every_seconds"):
+                    self._conn.settimeout(_SERVER_SILENCE_LIMIT_SECONDS)
+                else:
+                    self._conn.settimeout(None)
                 logger.info("Conectado e registrado no connector")
                 self.connected = True
                 delay = self._retry_delay  # reseta o backoff após sucesso
@@ -199,6 +220,8 @@ class ControllerTransport:
                     if msg:
                         self._dispatch(msg)
 
+            except socket.timeout:
+                logger.warning("Servidor ficou em silêncio além do limite: reconectando")
             except (OSError, ConnectionError, json.JSONDecodeError) as err:
                 logger.warning(f"Falha na conexão: {err}")
             except Exception:
@@ -242,9 +265,11 @@ class ControllerTransport:
         })
 
     def _send(self, obj: dict) -> None:
-        if not self._conn:
+        conn = self._conn
+        if not conn:
             return
-        self._conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+        with self._send_lock:
+            conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
 
     def _read_message(self, buffer: bytes):
         while b"\n" not in buffer:
